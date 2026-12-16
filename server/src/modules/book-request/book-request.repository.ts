@@ -6,6 +6,7 @@ import {
   desc,
   eq,
   exists,
+  gt,
   ilike,
   inArray,
   isNotNull,
@@ -37,6 +38,8 @@ import type {
 } from '@bookorbit/types';
 
 import { isUniqueViolation } from '../../common/utils/db-error.utils';
+import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
+import type { ContentFilterRules } from '@bookorbit/types';
 import { DB } from '../../db';
 import * as schema from '../../db/schema';
 import {
@@ -48,6 +51,7 @@ import {
   bookRequestDedupeAliases,
   bookRequestDismissals,
   bookRequestDownloads,
+  bookRequesters,
   bookRequestSubscribers,
   bookRequests,
   books,
@@ -66,7 +70,7 @@ export type GrabClaimOutcome = 'claimed' | 'moved' | 'duplicate';
 
 type Db = NodePgDatabase<typeof schema>;
 /** What the write helpers below need, so they take a transaction as readily as the pool. */
-type RequestWriteExecutor = Pick<Db, 'insert'>;
+type RequestWriteExecutor = Pick<Db, 'insert' | 'execute'>;
 type RequestReadExecutor = Pick<Db, 'select'>;
 
 /**
@@ -515,6 +519,64 @@ export class BookRequestRepository {
       .limit(REQUESTER_OPTION_LIMIT);
   }
 
+  async findBookRequesterOptions(
+    search: string | null,
+    libraryIds: number[],
+    contentFilters?: ContentFilterRules,
+  ): Promise<BookRequestRequesterOption[]> {
+    if (libraryIds.length === 0) return [];
+    const pattern = search?.trim() ? containsPattern(search.trim()) : null;
+    return this.db
+      .selectDistinct({ userId: users.id, username: users.username, name: users.name })
+      .from(bookRequesters)
+      .innerJoin(users, eq(users.id, bookRequesters.userId))
+      .innerJoin(books, eq(books.id, bookRequesters.bookId))
+      .where(
+        and(
+          inArray(books.libraryId, libraryIds),
+          pattern ? or(ilike(users.name, pattern), ilike(users.username, pattern)) : undefined,
+          ...(contentFilters ? buildContentFilterClauses(contentFilters, this.db) : []),
+        ),
+      )
+      .orderBy(asc(users.name), asc(users.username), asc(users.id))
+      .limit(REQUESTER_OPTION_LIMIT);
+  }
+
+  async findAssignableRequesterOptions(search: string | null): Promise<BookRequestRequesterOption[]> {
+    const pattern = search?.trim() ? containsPattern(search.trim()) : null;
+    return this.db
+      .select({ userId: users.id, username: users.username, name: users.name })
+      .from(users)
+      .where(and(eq(users.active, true), pattern ? or(ilike(users.name, pattern), ilike(users.username, pattern)) : undefined))
+      .orderBy(asc(users.name), asc(users.username), asc(users.id))
+      .limit(REQUESTER_OPTION_LIMIT);
+  }
+
+  async findBooksForRequesterAssignment(bookIds: number[], contentFilters?: ContentFilterRules): Promise<Array<{ id: number; libraryId: number }>> {
+    return this.db
+      .select({ id: books.id, libraryId: books.libraryId })
+      .from(books)
+      .where(and(inArray(books.id, bookIds), ...(contentFilters ? buildContentFilterClauses(contentFilters, this.db) : [])));
+  }
+
+  async requesterExists(userId: number): Promise<boolean> {
+    const [row] = await this.db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, userId), eq(users.active, true)))
+      .limit(1);
+    return row !== undefined;
+  }
+
+  async addBookRequester(bookIds: number[], userId: number): Promise<number> {
+    const rows = await this.db
+      .insert(bookRequesters)
+      .values(bookIds.map((bookId) => ({ bookId, userId })))
+      .onConflictDoNothing()
+      .returning({ bookId: bookRequesters.bookId });
+    return rows.length;
+  }
+
   async findById(id: number): Promise<BookRequestJoinedRow | undefined> {
     const [row] = await this.db
       .select({
@@ -690,7 +752,47 @@ export class BookRequestRepository {
     if (keys.length > 0) {
       await tx.insert(bookRequestDedupeAliases).values(keys.map((dedupeKey) => ({ requestId: row.id, dedupeKey })));
     }
+    if (row.matchedBookId != null) await this.recordRequesters(tx, row.id);
     return row;
+  }
+
+  private async recordRequesters(tx: RequestWriteExecutor, requestId: number): Promise<void> {
+    await tx.execute(sql`
+      insert into ${bookRequesters} (book_id, user_id)
+      select ${bookRequests.matchedBookId}, ${bookRequests.userId}
+      from ${bookRequests}
+      where ${bookRequests.id} = ${requestId} and ${bookRequests.matchedBookId} is not null
+      union
+      select ${bookRequests.matchedBookId}, ${bookRequestSubscribers.userId}
+      from ${bookRequests}
+      inner join ${bookRequestSubscribers} on ${bookRequestSubscribers.requestId} = ${bookRequests.id}
+      where ${bookRequests.id} = ${requestId} and ${bookRequests.matchedBookId} is not null
+      on conflict do nothing
+    `);
+  }
+
+  async backfillRequesters(afterId: number, limit: number): Promise<number | null> {
+    const rows = await this.db
+      .select({ id: bookRequests.id })
+      .from(bookRequests)
+      .where(and(gt(bookRequests.id, afterId), isNotNull(bookRequests.matchedBookId)))
+      .orderBy(asc(bookRequests.id))
+      .limit(limit);
+    if (rows.length === 0) return null;
+    const ids = rows.map((row) => row.id);
+    await this.db.execute(sql`
+      insert into ${bookRequesters} (book_id, user_id)
+      select ${bookRequests.matchedBookId}, ${bookRequests.userId}
+      from ${bookRequests}
+      where ${inArray(bookRequests.id, ids)} and ${bookRequests.matchedBookId} is not null
+      union
+      select ${bookRequests.matchedBookId}, ${bookRequestSubscribers.userId}
+      from ${bookRequests}
+      inner join ${bookRequestSubscribers} on ${bookRequestSubscribers.requestId} = ${bookRequests.id}
+      where ${inArray(bookRequests.id, ids)} and ${bookRequests.matchedBookId} is not null
+      on conflict do nothing
+    `);
+    return ids[ids.length - 1]!;
   }
 
   /**
@@ -700,6 +802,13 @@ export class BookRequestRepository {
    * have never heard of a code and should not have to.
    */
   async update(id: number, data: Partial<NewBookRequestRow>): Promise<BookRequestRow | undefined> {
+    if (data.matchedBookId != null) {
+      return this.db.transaction(async (tx) => {
+        const [row] = await tx.update(bookRequests).set(withFailureFields(data)).where(eq(bookRequests.id, id)).returning();
+        if (row) await this.recordRequesters(tx, id);
+        return row;
+      });
+    }
     const [row] = await this.db.update(bookRequests).set(withFailureFields(data)).where(eq(bookRequests.id, id)).returning();
     return row;
   }
@@ -716,6 +825,17 @@ export class BookRequestRepository {
    */
   async updateIf(id: number, expected: readonly BookRequestStatus[], data: Partial<NewBookRequestRow>): Promise<BookRequestRow | undefined> {
     if (expected.length === 0) return undefined;
+    if (data.matchedBookId != null) {
+      return this.db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(bookRequests)
+          .set(withFailureFields(data))
+          .where(and(eq(bookRequests.id, id), inArray(bookRequests.status, [...expected])))
+          .returning();
+        if (row) await this.recordRequesters(tx, id);
+        return row;
+      });
+    }
     const [row] = await this.db
       .update(bookRequests)
       .set(withFailureFields(data))
@@ -786,7 +906,15 @@ export class BookRequestRepository {
   }
 
   async addSubscriber(requestId: number, userId: number): Promise<void> {
-    await this.db.insert(bookRequestSubscribers).values({ requestId, userId }).onConflictDoNothing();
+    await this.db.transaction(async (tx) => {
+      const [request] = await tx
+        .select({ matchedBookId: bookRequests.matchedBookId })
+        .from(bookRequests)
+        .where(eq(bookRequests.id, requestId))
+        .for('update');
+      await tx.insert(bookRequestSubscribers).values({ requestId, userId }).onConflictDoNothing();
+      if (request?.matchedBookId != null) await this.recordRequesters(tx, requestId);
+    });
   }
 
   /** True when a subscription was actually there to remove, so the caller can 404 on a stale one. */
@@ -914,11 +1042,17 @@ export class BookRequestRepository {
    */
   async remove(id: number, expected: readonly BookRequestStatus[]): Promise<boolean> {
     if (expected.length === 0) return false;
-    const rows = await this.db
-      .delete(bookRequests)
-      .where(and(eq(bookRequests.id, id), inArray(bookRequests.status, [...expected])))
-      .returning({ id: bookRequests.id });
-    return rows.length > 0;
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ id: bookRequests.id, matchedBookId: bookRequests.matchedBookId })
+        .from(bookRequests)
+        .where(and(eq(bookRequests.id, id), inArray(bookRequests.status, [...expected])))
+        .for('update');
+      if (!row) return false;
+      if (row.matchedBookId != null) await this.recordRequesters(tx, id);
+      await tx.delete(bookRequests).where(eq(bookRequests.id, id));
+      return true;
+    });
   }
 
   /** Requester plus every subscriber, for "it landed" notifications. */
