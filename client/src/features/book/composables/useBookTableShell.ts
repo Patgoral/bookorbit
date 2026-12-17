@@ -30,11 +30,8 @@ export function useBookTableShell({ books, selectionMode, querySelection, onMove
   const { setBookContext } = useBookNavigation()
   const tableControls = useTableViewControls()
   const selection = useBookViewSelection(books, selectionMode)
-  const { readOnlySelection, canEditSelectionMetadata, canDeleteSelection, mergeSelection, linkSelection } = useBookSelectionPermissions(
-    books,
-    selection.selectedIds,
-    querySelection,
-  )
+  const { readOnlySelection, canEditSelectionMetadata, canAssignSelectionRequester, canDeleteSelection, mergeSelection, linkSelection } =
+    useBookSelectionPermissions(books, selection.selectedIds, querySelection)
 
   const {
     pendingId: deleteBookId,
@@ -193,6 +190,7 @@ export function useBookTableShell({ books, selectionMode, querySelection, onMove
     ...selection,
     readOnlySelection,
     canEditSelectionMetadata,
+    canAssignSelectionRequester,
     canDeleteSelection,
     mergeSelection,
     mergeOpen,

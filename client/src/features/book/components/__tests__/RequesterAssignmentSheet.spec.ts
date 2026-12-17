@@ -49,4 +49,17 @@ describe('RequesterAssignmentSheet', () => {
     await wrapper.get('input[type="radio"]').setValue()
     expect(wrapper.get('button').attributes('disabled')).toBeDefined()
   })
+
+  it('clears stale options and selection as soon as the search changes', async () => {
+    const wrapper = mountSheet()
+    await flushPromises()
+    await wrapper.get('input[type="radio"]').setValue()
+    expect(wrapper.get('button').attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('input:not([type="radio"])').setValue('another user')
+
+    expect(wrapper.find('input[type="radio"]').exists()).toBe(false)
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
 })

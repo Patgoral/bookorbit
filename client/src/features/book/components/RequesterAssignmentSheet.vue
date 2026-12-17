@@ -33,6 +33,7 @@ async function searchUsers(search: string) {
 watch(query, (value) => {
   sequence++
   selected.value = null
+  options.value = []
   clearTimeout(timer)
   timer = setTimeout(() => void searchUsers(value), 200)
 })

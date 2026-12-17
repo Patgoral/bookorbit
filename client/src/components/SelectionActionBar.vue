@@ -86,6 +86,7 @@ const props = withDefaults(
     inCollection?: boolean
     allowGeneration?: boolean
     allowRequesterAssignment?: boolean
+    requesterAssignable?: boolean
     inFlight?: BulkRunInFlight | null
     // Selection is query-scoped (all matching across pages), so individual ids aren't enumerable.
     queryScoped?: boolean
@@ -169,7 +170,7 @@ const canAssignRequester = computed(
   () =>
     props.allowRequesterAssignment &&
     !props.queryScoped &&
-    props.metadataEditable !== false &&
+    props.requesterAssignable === true &&
     canBulkActions.value &&
     hasPermission(Permission.ManageAppSettings),
 )
