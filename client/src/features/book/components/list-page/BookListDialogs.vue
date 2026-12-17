@@ -56,6 +56,7 @@ function setRequesterAssignmentOpen(open: boolean) {
     @assign-requester="handleAssignRequester"
     :read-only-selection="page.readOnlySelection"
     :metadata-editable="page.canEditSelectionMetadata"
+    :requester-assignable="page.canAssignSelectionRequester"
     :can-delete="page.canDeleteSelection"
     :visible="page.selectionMode"
     :count="page.selectedCount"

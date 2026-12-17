@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   and,
   asc,
@@ -38,6 +38,7 @@ import type {
 } from '@bookorbit/types';
 
 import { isUniqueViolation } from '../../common/utils/db-error.utils';
+import { BookChangesService } from '../../common/book-changes/book-changes.service';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import type { ContentFilterRules } from '@bookorbit/types';
 import { DB } from '../../db';
@@ -218,7 +219,15 @@ export interface OwnedMatchLookup {
 
 @Injectable()
 export class BookRequestRepository {
-  constructor(@Inject(DB) private readonly db: Db) {}
+  constructor(
+    @Inject(DB) private readonly db: Db,
+    @Optional() private readonly bookChanges?: BookChangesService,
+  ) {}
+
+  private notifyMatchedBooks(rows: readonly (BookRequestRow | null | undefined)[]): void {
+    const bookIds = [...new Set(rows.map((row) => row?.matchedBookId).filter((bookId): bookId is number => bookId != null))];
+    if (bookIds.length > 0) this.bookChanges?.notify({ bookIds });
+  }
 
   /**
    * Who may see a row on this list: the requester or a subscriber when the list is personal, and
@@ -610,7 +619,9 @@ export class BookRequestRepository {
    * the next requester will not collide with, and nothing would ever notice.
    */
   async create(data: NewBookRequestRow, aliasKeys: string[] = []): Promise<BookRequestRow> {
-    return this.db.transaction(async (tx) => this.insertWithAliases(tx, data, aliasKeys));
+    const row = await this.db.transaction(async (tx) => this.insertWithAliases(tx, data, aliasKeys));
+    this.notifyMatchedBooks([row]);
+    return row;
   }
 
   /**
@@ -622,11 +633,13 @@ export class BookRequestRepository {
    * two people submitting at the same time never wait on each other. Null means the cap refused.
    */
   async createWithinSelfServeCap(data: NewBookRequestRow, aliasKeys: string[], maxLive: number): Promise<BookRequestRow | null> {
-    return this.db.transaction(async (tx) => {
+    const row = await this.db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(${SELF_SERVE_CAP_LOCK_NAMESPACE}, ${data.userId})`);
       if ((await countLiveSelfServe(tx, data.userId)) >= maxLive) return null;
       return this.insertWithAliases(tx, data, aliasKeys);
     });
+    this.notifyMatchedBooks([row]);
+    return row;
   }
 
   /**
@@ -641,7 +654,7 @@ export class BookRequestRepository {
     entries: Array<{ data: NewBookRequestRow; aliasKeys: string[] }>,
     selfServeCap: { userId: number; maxLive: number; newRows: number } | null,
   ): Promise<BookRequestRow[] | null> {
-    return this.db.transaction(async (tx) => {
+    const rows = await this.db.transaction(async (tx) => {
       if (selfServeCap && selfServeCap.newRows > 0) {
         await tx.execute(sql`select pg_advisory_xact_lock(${SELF_SERVE_CAP_LOCK_NAMESPACE}, ${selfServeCap.userId})`);
         if ((await countLiveSelfServe(tx, selfServeCap.userId)) + selfServeCap.newRows > selfServeCap.maxLive) return null;
@@ -659,6 +672,8 @@ export class BookRequestRepository {
       }
       return rows;
     });
+    this.notifyMatchedBooks(rows ?? []);
+    return rows;
   }
 
   /**
@@ -803,11 +818,13 @@ export class BookRequestRepository {
    */
   async update(id: number, data: Partial<NewBookRequestRow>): Promise<BookRequestRow | undefined> {
     if (data.matchedBookId != null) {
-      return this.db.transaction(async (tx) => {
+      const row = await this.db.transaction(async (tx) => {
         const [row] = await tx.update(bookRequests).set(withFailureFields(data)).where(eq(bookRequests.id, id)).returning();
         if (row) await this.recordRequesters(tx, id);
         return row;
       });
+      this.notifyMatchedBooks([row]);
+      return row;
     }
     const [row] = await this.db.update(bookRequests).set(withFailureFields(data)).where(eq(bookRequests.id, id)).returning();
     return row;
@@ -826,7 +843,7 @@ export class BookRequestRepository {
   async updateIf(id: number, expected: readonly BookRequestStatus[], data: Partial<NewBookRequestRow>): Promise<BookRequestRow | undefined> {
     if (expected.length === 0) return undefined;
     if (data.matchedBookId != null) {
-      return this.db.transaction(async (tx) => {
+      const row = await this.db.transaction(async (tx) => {
         const [row] = await tx
           .update(bookRequests)
           .set(withFailureFields(data))
@@ -835,6 +852,8 @@ export class BookRequestRepository {
         if (row) await this.recordRequesters(tx, id);
         return row;
       });
+      this.notifyMatchedBooks([row]);
+      return row;
     }
     const [row] = await this.db
       .update(bookRequests)
@@ -906,7 +925,7 @@ export class BookRequestRepository {
   }
 
   async addSubscriber(requestId: number, userId: number): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    const bookId = await this.db.transaction(async (tx) => {
       const [request] = await tx
         .select({ matchedBookId: bookRequests.matchedBookId })
         .from(bookRequests)
@@ -914,7 +933,9 @@ export class BookRequestRepository {
         .for('update');
       await tx.insert(bookRequestSubscribers).values({ requestId, userId }).onConflictDoNothing();
       if (request?.matchedBookId != null) await this.recordRequesters(tx, requestId);
+      return request?.matchedBookId;
     });
+    if (bookId != null) this.bookChanges?.notify({ bookIds: [bookId] });
   }
 
   /** True when a subscription was actually there to remove, so the caller can 404 on a stale one. */
@@ -1042,17 +1063,19 @@ export class BookRequestRepository {
    */
   async remove(id: number, expected: readonly BookRequestStatus[]): Promise<boolean> {
     if (expected.length === 0) return false;
-    return this.db.transaction(async (tx) => {
+    const row = await this.db.transaction(async (tx) => {
       const [row] = await tx
         .select({ id: bookRequests.id, matchedBookId: bookRequests.matchedBookId })
         .from(bookRequests)
         .where(and(eq(bookRequests.id, id), inArray(bookRequests.status, [...expected])))
         .for('update');
-      if (!row) return false;
+      if (!row) return undefined;
       if (row.matchedBookId != null) await this.recordRequesters(tx, id);
       await tx.delete(bookRequests).where(eq(bookRequests.id, id));
-      return true;
+      return row;
     });
+    if (row?.matchedBookId != null) this.bookChanges?.notify({ bookIds: [row.matchedBookId] });
+    return row !== undefined;
   }
 
   /** Requester plus every subscriber, for "it landed" notifications. */

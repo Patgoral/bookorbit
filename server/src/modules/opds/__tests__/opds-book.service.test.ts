@@ -415,7 +415,10 @@ describe('OpdsBookService', () => {
     vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValue([1, 2]);
 
     await expect(service.getBooksPage(7, 'title_desc', 2, 10, { smartScopeId: 9 })).resolves.toEqual({ entries: [{ id: 1 }], total: 1 });
-    expect(queryBuilder.buildWhere).toHaveBeenCalledWith({ op: 'and' }, { accessibleLibraryIds: [1, 2], userId: 7, canFilterOtherRequesters: false });
+    expect(queryBuilder.buildWhere).toHaveBeenCalledWith(
+      { op: 'and' },
+      { accessibleLibraryIds: [1, 2], userId: 7, canFilterOtherRequesters: false, trustedAccountRequesterAdmin: true },
+    );
     expect(paginatedSpy).toHaveBeenCalledTimes(1);
   });
 

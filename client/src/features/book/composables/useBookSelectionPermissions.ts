@@ -45,6 +45,7 @@ export function useBookSelectionPermissions(books: Ref<BookCard[]>, selectedIds:
     )
   }
   const canEditSelectionMetadata = computed(() => canEditSelectionWith(Permission.LibraryEditMetadata))
+  const canAssignSelectionRequester = computed(() => canEditSelectionWith(Permission.ManageAppSettings))
   const canDeleteSelection = computed(() => canEditSelectionWith(Permission.LibraryDeleteBooks))
 
   /**
@@ -100,5 +101,5 @@ export function useBookSelectionPermissions(books: Ref<BookCard[]>, selectedIds:
     return { disabledReason: linkDisabledReason({ queryScoped: false, count: selectedIds.value.size, allEditable }) }
   })
 
-  return { readOnlySelection, canEditSelectionMetadata, canDeleteSelection, mergeSelection, linkSelection }
+  return { readOnlySelection, canEditSelectionMetadata, canAssignSelectionRequester, canDeleteSelection, mergeSelection, linkSelection }
 }

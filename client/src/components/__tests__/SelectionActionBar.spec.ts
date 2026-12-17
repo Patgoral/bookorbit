@@ -99,13 +99,16 @@ describe('SelectionActionBar demo restriction', () => {
 
   it('only offers requester assignment to administrators with an editable explicit selection', async () => {
     const wrapper = mountBar()
-    await wrapper.setProps({ allowRequesterAssignment: true })
+    await wrapper.setProps({ allowRequesterAssignment: true, requesterAssignable: true })
     expect(wrapper.find('[data-testid="action-assign-requester"]').exists()).toBe(false)
     permissionState.allowed.add('manage_app_settings')
     const admin = mountBar()
-    await admin.setProps({ allowRequesterAssignment: true })
+    await admin.setProps({ allowRequesterAssignment: true, requesterAssignable: true, metadataEditable: false })
     await admin.find('[data-testid="action-assign-requester"]').trigger('click')
     expect(admin.emitted('assign-requester')).toHaveLength(1)
+    await admin.setProps({ requesterAssignable: false })
+    expect(admin.find('[data-testid="action-assign-requester"]').exists()).toBe(false)
+    await admin.setProps({ requesterAssignable: true })
     await admin.setProps({ queryScoped: true })
     expect(admin.find('[data-testid="action-assign-requester"]').exists()).toBe(false)
   })

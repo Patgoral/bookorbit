@@ -34,6 +34,18 @@ function context(ids: number[] = [1]) {
 }
 
 describe('metadata permissions for bulk selections', () => {
+  it('uses requester administration and editor access independently of metadata edit permission', () => {
+    permissions.value = [Permission.ManageAppSettings]
+    const ctx = context([1, 3])
+    expect(ctx.canAssignSelectionRequester.value).toBe(true)
+    expect(ctx.canEditSelectionMetadata.value).toBe(false)
+    ctx.selectedIds.value.add(2)
+    expect(ctx.canAssignSelectionRequester.value).toBe(false)
+    ctx.selectedIds.value.delete(2)
+    permissions.value = []
+    expect(ctx.canAssignSelectionRequester.value).toBe(false)
+  })
+
   it('permits an editor and owner selection and rejects a mixed viewer selection', () => {
     const ctx = context([1, 3])
     expect(ctx.canEditSelectionMetadata.value).toBe(true)

@@ -180,6 +180,161 @@ describe('BookRequestRepository.updateIf', () => {
   });
 });
 
+describe('BookRequestRepository requester change notifications', () => {
+  it('notifies only after a matched request update commits', async () => {
+    const tx = { ...makeDb(), execute: vi.fn().mockResolvedValue(undefined) };
+    tx.returning.mockResolvedValue([{ id: 7, matchedBookId: 42 }]);
+    const calls: string[] = [];
+    const db = {
+      transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => {
+        const row = await callback(tx);
+        calls.push('commit');
+        return row;
+      }),
+    };
+    const changes = { notify: vi.fn(() => calls.push('notify')) };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.updateIf(7, ['importing'], { status: 'available', matchedBookId: 42 });
+
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+    expect(calls).toEqual(['commit', 'notify']);
+  });
+
+  it('does not notify when a requester write rolls back', async () => {
+    const tx = { ...makeDb(), execute: vi.fn().mockResolvedValue(undefined) };
+    tx.returning.mockResolvedValue([{ id: 7, matchedBookId: 42 }]);
+    const db = {
+      transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => {
+        await callback(tx);
+        throw new Error('commit failed');
+      }),
+    };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await expect(repo.updateIf(7, ['importing'], { status: 'available', matchedBookId: 42 })).rejects.toThrow('commit failed');
+    expect(changes.notify).not.toHaveBeenCalled();
+  });
+
+  it('does not notify when a conditional match loses the race', async () => {
+    const tx = { ...makeDb(), execute: vi.fn() };
+    tx.returning.mockResolvedValue([]);
+    const db = { transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)) };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await expect(repo.updateIf(7, ['importing'], { matchedBookId: 42 })).resolves.toBeUndefined();
+    expect(changes.notify).not.toHaveBeenCalled();
+  });
+
+  it('notifies after an unconditional matched request update', async () => {
+    const tx = { ...makeDb(), execute: vi.fn().mockResolvedValue(undefined) };
+    tx.returning.mockResolvedValue([{ id: 7, matchedBookId: 42 }]);
+    const db = { transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)) };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.update(7, { matchedBookId: 42 });
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+  });
+
+  it('notifies for a newly created matched request', async () => {
+    const tx = {
+      insert: vi.fn().mockReturnValue({ values: vi.fn().mockReturnValue({ returning: vi.fn().mockResolvedValue([{ id: 7, matchedBookId: 42 }]) }) }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const db = { transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)) };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.create({ userId: 1, matchedBookId: 42 } as never);
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+  });
+
+  it('notifies once for both matched halves of a created pair', async () => {
+    const returning = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: 7, matchedBookId: 42 }])
+      .mockResolvedValueOnce([{ id: 8, matchedBookId: 42 }]);
+    const tx = {
+      ...makeDb(),
+      insert: vi.fn().mockReturnValue({ values: () => ({ returning }) }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const db = { transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)) };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.createPair(
+      [
+        { data: { userId: 1 } as never, aliasKeys: [] },
+        { data: { userId: 1 } as never, aliasKeys: [] },
+      ],
+      null,
+    );
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+  });
+
+  it('notifies for a matched request created under the self-serve cap', async () => {
+    const tx = {
+      select: vi.fn().mockReturnValue({ from: () => ({ where: () => Promise.resolve([{ total: 0 }]) }) }),
+      insert: vi.fn().mockReturnValue({ values: () => ({ returning: () => Promise.resolve([{ id: 7, matchedBookId: 42 }]) }) }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const db = { transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx)) };
+    const changes = { notify: vi.fn() };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.createWithinSelfServeCap({ userId: 1, matchedBookId: 42 } as never, [], 10);
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+  });
+
+  it('notifies for an added subscriber after the transaction commits', async () => {
+    const tx = {
+      select: vi.fn().mockReturnValue({ from: () => ({ where: () => ({ for: () => Promise.resolve([{ matchedBookId: 42 }]) }) }) }),
+      insert: vi.fn().mockReturnValue({ values: () => ({ onConflictDoNothing: () => Promise.resolve() }) }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const calls: string[] = [];
+    const db = {
+      transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => {
+        const result = await callback(tx);
+        calls.push('commit');
+        return result;
+      }),
+    };
+    const changes = { notify: vi.fn(() => calls.push('notify')) };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await repo.addSubscriber(7, 9);
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+    expect(calls).toEqual(['commit', 'notify']);
+  });
+
+  it('notifies after preserving requesters while deleting a matched request', async () => {
+    const tx = {
+      select: vi.fn().mockReturnValue({ from: () => ({ where: () => ({ for: () => Promise.resolve([{ id: 7, matchedBookId: 42 }]) }) }) }),
+      delete: vi.fn().mockReturnValue({ where: () => Promise.resolve() }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    };
+    const calls: string[] = [];
+    const db = {
+      transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) => {
+        const result = await callback(tx);
+        calls.push('commit');
+        return result;
+      }),
+    };
+    const changes = { notify: vi.fn(() => calls.push('notify')) };
+    const repo = new BookRequestRepository(db as never, changes as never);
+
+    await expect(repo.remove(7, ['available'])).resolves.toBe(true);
+    expect(changes.notify).toHaveBeenCalledExactlyOnceWith({ bookIds: [42] });
+    expect(calls).toEqual(['commit', 'notify']);
+  });
+});
+
 describe('BookRequestRepository.claimForGrab', () => {
   it('reports the claim as taken when a row matched', async () => {
     const db = makeDb();

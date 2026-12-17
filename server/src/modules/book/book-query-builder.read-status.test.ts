@@ -47,11 +47,11 @@ const USER_SCOPE = /"user_book_status"\."user_id" = \$/g;
 const BOOK_CORRELATION = /"user_book_status"\."book_id" = "books"\."id"/g;
 
 describe('requestedBy filter', () => {
-  function compile(value: string[], canFilterOtherRequesters = false) {
+  function compile(value: string[], canFilterOtherRequesters = false, trustedAccountRequesterAdmin = false) {
     const db = makeDb();
     const builder = new BookQueryBuilder(db as never, new BookSortBuilder());
     const filter = { type: 'group', join: 'AND', rules: [{ type: 'rule', field: 'requestedBy', operator: 'includesAny', value }] } as GroupRule;
-    const where = builder.buildWhere(filter, { accessibleLibraryIds: [1], userId: USER_ID, canFilterOtherRequesters });
+    const where = builder.buildWhere(filter, { accessibleLibraryIds: [1], userId: USER_ID, canFilterOtherRequesters, trustedAccountRequesterAdmin });
     return db.select({ id: books.id }).from(books).where(where).toSQL();
   }
 
@@ -69,6 +69,14 @@ describe('requestedBy filter', () => {
     const query = compile(['20'], true);
     expect(query.sql).not.toContain('"app_settings"');
     expect(query.sql).toContain('or true');
+  });
+
+  it('checks current account permissions only when the caller trusts the account', () => {
+    const trusted = compile(['20'], false, true);
+    const untrusted = compile(['20']);
+    expect(trusted.sql).toContain('"user_permissions"');
+    expect(trusted.sql).toContain('manage_app_settings');
+    expect(untrusted.sql).not.toContain('"user_permissions"');
   });
 
   it('rejects invalid requester identifiers', () => {

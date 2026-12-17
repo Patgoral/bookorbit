@@ -30,6 +30,7 @@ export class RequesterFilterService {
 
   async update(enabled: boolean) {
     await this.settings.setValue(APP_SETTING_KEYS.ALLOW_FILTER_OTHER_REQUESTERS, String(enabled));
+    this.bookChanges.notify({ everyone: true });
     return { enabled };
   }
 
