@@ -3,6 +3,8 @@ import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 
+import { BookChangesService } from '../../common/book-changes/book-changes.service';
+import { JumpBucketsCache } from '../book/jump-buckets-cache.service';
 import { RequesterFilterService } from './requester-filter.service';
 import { AssignBookRequesterDto } from './dto/assign-book-requester.dto';
 
@@ -29,6 +31,36 @@ function makeService(setting: string | null) {
 }
 
 describe('RequesterFilterService', () => {
+  it('clears cached navigation when requester visibility is disabled', async () => {
+    const changes = new BookChangesService();
+    const cache = new JumpBucketsCache(changes);
+    cache.onModuleInit();
+    const load = vi.fn().mockResolvedValueOnce('before').mockResolvedValueOnce('after');
+    const settings = { setValue: vi.fn().mockResolvedValue(undefined) };
+    const service = new RequesterFilterService(settings as never, {} as never, {} as never, changes);
+
+    await expect(cache.get(7, 'requester', load)).resolves.toBe('before');
+    await service.update(false);
+    await expect(cache.get(7, 'requester', load)).resolves.toBe('after');
+    expect(load).toHaveBeenCalledTimes(2);
+    cache.onModuleDestroy();
+  });
+
+  it('invalidates cached book queries after changing requester visibility', async () => {
+    const { service, settings, bookChanges } = makeService(null);
+    await expect(service.update(false)).resolves.toEqual({ enabled: false });
+    expect(settings.setValue).toHaveBeenCalledWith('allow_filter_other_requesters', 'false');
+    expect(bookChanges.notify).toHaveBeenCalledExactlyOnceWith({ everyone: true });
+    expect(settings.setValue.mock.invocationCallOrder[0]).toBeLessThan(bookChanges.notify.mock.invocationCallOrder[0]!);
+  });
+
+  it('does not invalidate cached book queries when saving visibility fails', async () => {
+    const { service, settings, bookChanges } = makeService(null);
+    settings.setValue.mockRejectedValue(new Error('database unavailable'));
+    await expect(service.update(false)).rejects.toThrow('database unavailable');
+    expect(bookChanges.notify).not.toHaveBeenCalled();
+  });
+
   it('validates requester assignment size and identifiers', async () => {
     expect(await validate(plainToInstance(AssignBookRequesterDto, { bookIds: [1, 2], userId: 7 }))).toHaveLength(0);
     expect(
