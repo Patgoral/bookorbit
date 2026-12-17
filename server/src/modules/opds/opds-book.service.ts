@@ -1383,6 +1383,7 @@ export class OpdsBookService {
       accessibleLibraryIds: accessibleIds,
       userId,
       canFilterOtherRequesters: isSuperuser,
+      trustedAccountRequesterAdmin: true,
       contentFilters,
     });
     const statusClause = eq(books.status, 'present');
